@@ -14,11 +14,10 @@ export default defineConfig({
   integrations: [
     react(),
     sitemap(),
-    partytown({
-      config: {
-        forward: ["dataLayer.push"],
-      },
-    }),
+    // GTM runs on the main thread (see googleTagManagerHead.astro), so don't
+    // forward dataLayer.push to the Partytown worker: that would hijack every
+    // push and GTM would never see custom events like cta_click.
+    partytown(),
     icon(),
   ],
   adapter: netlify(),

@@ -1,0 +1,54 @@
+<!--
+  Pushes a `cta_click` event to the GTM dataLayer when a visitor clicks a
+  call-to-action link: any link to /contact or /pricing, plus mailto: and tel:.
+
+  One delegated listener on `document` covers every current and future CTA,
+  so individual buttons don't need tagging. Astro bundles this as a module
+  script, which runs once and keeps working across <ClientRouter /> page swaps.
+
+  GA4 runs inside GTM container GTM-5MNRN8LL, which ignores gtag('event')
+  calls, so this uses the GTM-native { event: ... } format. To reach GA4 it
+  needs, in GTM: Data Layer Variables for link_url / link_text / cta_location,
+  a Custom Event trigger on `cta_click`, and a GA4 Event tag sending
+  `cta_click` with those three parameters. cta_location (nav | footer |
+  content) must also be registered as a custom dimension in GA.
+-->
+<script>
+  const w = window as unknown as { dataLayer: Record<string, unknown>[] }
+  w.dataLayer = w.dataLayer || []
+
+  const CTA_PATHS = ["/contact", "/pricing"]
+
+  function isCta(link: HTMLAnchorElement): boolean {
+    if (link.protocol === "mailto:" || link.protocol === "tel:") return true
+    if (link.origin !== window.location.origin) return false
+    const path = link.pathname.replace(/\/+$/, "")
+    return CTA_PATHS.includes(path)
+  }
+
+  function locationOf(link: HTMLElement): string {
+    if (link.closest("footer")) return "footer"
+    if (link.closest("header, nav")) return "nav"
+    return "content"
+  }
+
+  document.addEventListener(
+    "click",
+    (event) => {
+      const target = event.target as Element | null
+      const link = target?.closest?.("a[href]") as HTMLAnchorElement | null
+      if (!link || !isCta(link)) return
+
+      w.dataLayer.push({
+        event: "cta_click",
+        link_url: link.href,
+        link_text: (link.textContent || link.getAttribute("aria-label") || "")
+          .replace(/\s+/g, " ")
+          .trim()
+          .slice(0, 100),
+        cta_location: locationOf(link),
+      })
+    },
+    { capture: true },
+  )
+</script>
