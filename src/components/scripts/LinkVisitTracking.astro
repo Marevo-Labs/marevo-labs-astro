@@ -1,0 +1,272 @@
+<!--
+  Reports outreach link visits to lead-engine so follow-ups can be timed.
+
+  Outreach emails link here with UTM tags, e.g.
+    /ai-consulting/?utm_source=outreach&utm_medium=email&utm_campaign=marevo-intro&utm_content=tfi-insurance
+  where utm_content is a per-business slug. When a visitor lands with
+  utm_content (and utm_medium=email or utm_source=outreach), this starts a
+  "visit" kept in sessionStorage (in memory if storage is unavailable), so it
+  follows the visitor across pages in the same tab, and a reload with the
+  same slug continues the same visit.
+
+  For each visit it tracks pages viewed, engaged time (ms while the tab is
+  visible) and max scroll depth, and POSTs a beacon to lead-engine: on
+  landing, on every page navigation (debounced to one per ~2s), and with
+  final totals when the tab is hidden or the page is unloaded. The endpoint
+  upserts by visitId.
+
+  Visitors without these UTM tags and no active visit trigger no network
+  calls at all. Errors are swallowed; tracking must never break the page.
+  Astro bundles this as a module script, which runs once; <ClientRouter />
+  page swaps fire `astro:page-load`.
+-->
+<script>
+  const ENDPOINT = "https://lead-engine-gamma.vercel.app/api/link-visit"
+  const STORAGE_KEY = "marevo_link_visit"
+  const DEBOUNCE_MS = 2000
+
+  interface Visit {
+    visitId: string
+    slug: string
+    campaign?: string
+    source?: string
+    medium?: string
+    landingPath: string
+    referrer?: string
+    pages: number
+    engagedMs: number
+    maxScrollPct: number
+  }
+
+  let visit: Visit | null = null
+  let memoryVisit: Visit | null = null
+  let visibleSince: number | null = null
+  let lastSentAt = 0
+  let lastFinalAt = 0
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null
+  let listenersAttached = false
+  let scrollQueued = false
+
+  function load(): Visit | null {
+    try {
+      const raw = sessionStorage.getItem(STORAGE_KEY)
+      if (raw) {
+        const parsed = JSON.parse(raw) as Visit
+        if (parsed && parsed.visitId && parsed.slug) return parsed
+      }
+    } catch {
+      /* storage unavailable */
+    }
+    return memoryVisit
+  }
+
+  function save(): void {
+    if (!visit) return
+    memoryVisit = visit
+    try {
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(visit))
+    } catch {
+      /* storage unavailable */
+    }
+  }
+
+  function newId(): string {
+    try {
+      if (crypto && typeof crypto.randomUUID === "function") return crypto.randomUUID()
+    } catch {
+      /* fall through */
+    }
+    return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12)
+  }
+
+  function clean(value: string | null): string | undefined {
+    const v = (value || "").trim()
+    return v ? v : undefined
+  }
+
+  function flushEngaged(): void {
+    if (!visit || visibleSince === null) return
+    const now = Date.now()
+    visit.engagedMs += Math.max(0, now - visibleSince)
+    visibleSince = document.visibilityState === "visible" ? now : null
+  }
+
+  function measureScroll(): void {
+    scrollQueued = false
+    if (!visit) return
+    const height = document.documentElement.scrollHeight || document.body.scrollHeight
+    if (!height) return
+    const pct = Math.round(((window.scrollY + window.innerHeight) / height) * 100)
+    const clamped = Math.max(0, Math.min(100, pct))
+    if (clamped > visit.maxScrollPct) visit.maxScrollPct = clamped
+  }
+
+  function transmit(): void {
+    if (!visit) return
+    flushEngaged()
+    measureScroll()
+    save()
+    const payload: Record<string, unknown> = {
+      visitId: visit.visitId,
+      slug: visit.slug,
+      campaign: visit.campaign,
+      source: visit.source,
+      medium: visit.medium,
+      landingPath: visit.landingPath,
+      pages: visit.pages,
+      engagedMs: visit.engagedMs,
+      maxScrollPct: visit.maxScrollPct,
+      referrer: visit.referrer,
+    }
+    const body = JSON.stringify(payload)
+    lastSentAt = Date.now()
+    let sent = false
+    try {
+      if (typeof navigator.sendBeacon === "function") {
+        sent = navigator.sendBeacon(ENDPOINT, new Blob([body], { type: "text/plain" }))
+      }
+    } catch {
+      sent = false
+    }
+    if (!sent) {
+      try {
+        fetch(ENDPOINT, { method: "POST", body, keepalive: true, mode: "no-cors" }).catch(
+          () => {},
+        )
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function send(final = false): void {
+    try {
+      if (!visit) return
+      if (final) {
+        if (pendingTimer) clearTimeout(pendingTimer)
+        pendingTimer = null
+        // visibilitychange->hidden and pagehide often fire back to back.
+        if (Date.now() - lastFinalAt < 1000) return
+        lastFinalAt = Date.now()
+        transmit()
+        return
+      }
+      const wait = DEBOUNCE_MS - (Date.now() - lastSentAt)
+      if (wait <= 0) {
+        transmit()
+      } else if (!pendingTimer) {
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null
+          try {
+            transmit()
+          } catch {
+            /* ignore */
+          }
+        }, wait)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function attachListeners(): void {
+    if (listenersAttached) return
+    listenersAttached = true
+    visibleSince = document.visibilityState === "visible" ? Date.now() : null
+
+    window.addEventListener(
+      "scroll",
+      () => {
+        if (scrollQueued) return
+        scrollQueued = true
+        requestAnimationFrame(() => {
+          try {
+            measureScroll()
+          } catch {
+            scrollQueued = false
+          }
+        })
+      },
+      { passive: true },
+    )
+
+    document.addEventListener("visibilitychange", () => {
+      try {
+        if (document.visibilityState === "hidden") {
+          flushEngaged()
+          visibleSince = null
+          send(true)
+        } else {
+          visibleSince = Date.now()
+          lastFinalAt = 0
+        }
+      } catch {
+        /* ignore */
+      }
+    })
+
+    window.addEventListener("pagehide", () => send(true))
+  }
+
+  // Called once per page view: on initial load and on each ClientRouter swap.
+  function handlePageView(isDocumentLoad: boolean): void {
+    const params = new URLSearchParams(window.location.search)
+    const rawSlug = params.get("utm_content")
+    const source = clean(params.get("utm_source"))
+    const medium = clean(params.get("utm_medium"))
+    const slug = rawSlug ? rawSlug.trim().toLowerCase() : ""
+    const tagged = !!slug && (medium === "email" || source === "outreach")
+
+    const stored = visit || load()
+    if (tagged && (!stored || stored.slug !== slug)) {
+      if (visit) send(true) // close out a different visit first
+      visit = {
+        visitId: newId(),
+        slug,
+        campaign: clean(params.get("utm_campaign")),
+        source,
+        medium,
+        landingPath: window.location.pathname,
+        referrer: clean(document.referrer),
+        pages: 1,
+        engagedMs: 0,
+        maxScrollPct: 0,
+      }
+      lastSentAt = 0
+    } else if (stored) {
+      const continuing = visit !== null
+      visit = stored
+      // New page view within an existing visit (swap, or reload/new document).
+      if (continuing || isDocumentLoad) visit.pages += 1
+    } else {
+      return // not an outreach visitor: do nothing
+    }
+
+    save()
+    attachListeners()
+    measureScroll()
+    send()
+  }
+
+  const initialHref = window.location.href
+  let sawFirstPageLoad = false
+
+  try {
+    handlePageView(true)
+  } catch {
+    /* ignore */
+  }
+
+  document.addEventListener("astro:page-load", () => {
+    try {
+      if (!sawFirstPageLoad) {
+        sawFirstPageLoad = true
+        // The initial astro:page-load duplicates the view handled above.
+        if (window.location.href === initialHref) return
+      }
+      handlePageView(false)
+    } catch {
+      /* ignore */
+    }
+  })
+</script>
